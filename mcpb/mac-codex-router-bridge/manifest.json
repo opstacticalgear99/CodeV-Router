@@ -1,0 +1,54 @@
+{
+  "manifest_version": "0.1",
+  "name": "mac-codex-router-bridge",
+  "display_name": "Mac-CodeX Router Bridge",
+  "version": "1.0.0",
+  "description": "通过本机 Router (127.0.0.1:4141) 安全调用固定项目的 Mac-CodeX Agent",
+  "author": {
+    "name": "Local Developer"
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "server.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server.js"],
+      "env": {
+        "ROUTER_KEY": "${user_config.router_key}",
+        "ROUTER_PROJECT": "${user_config.project_name}"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "codex_run",
+      "description": "向本机 Mac-CodeX Agent 发送开发或分析任务。45 秒内完成则直接返回结果，否则返回 running 状态，随后用 codex_poll 继续获取。同一对话多轮交互时请传入上一轮返回的 session_id。"
+    },
+    {
+      "name": "codex_poll",
+      "description": "只读：继续获取 codex_run 返回 running 的那一轮的结果，需要 session_id 和 turn_id，不会重新发送任务。"
+    }
+  ],
+  "user_config": {
+    "router_key": {
+      "type": "string",
+      "title": "Router Client Key",
+      "description": "专为 Claude 创建的 client key（需设置 allowed_models=[\"Mac-CodeX\"]，美元预算请留空以免触发 402）",
+      "required": true,
+      "sensitive": true
+    },
+    "project_name": {
+      "type": "string",
+      "title": "Project name",
+      "description": "/Volumes/Data/Projects 下已有的项目目录名（仅字母、数字、点、下划线、连字符）",
+      "default": "CodeV",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin"],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
+}
