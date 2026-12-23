@@ -1,52 +1,76 @@
-# CodeV Router
+# CodeV Router 4.8.124
 
-CodeV Router is a local-first gateway that connects CodeV and external clients to native AI agents and model APIs. One endpoint provides connection routing, authenticated access, session management, health checks and usage accounting.
+CodeV Router is a local-first gateway that connects CodeV and external clients to native AI agents and model APIs. One endpoint provides connection routing, authenticated access, session management, task dispatch and asynchronous execution, health checks and usage accounting.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    CD[Claude Desktop] --> MCP[Mac-CodeX MCP Bridge]
-    MCP -->|Mac-CodeX scoped key| R[CodeV Router]
-    CV[CodeV Desktop] -->|Client / Admin Key| R
-    API[API Clients] -->|Router Client Key| R
-    R --- SEC[Access control · Model scope · Rate limits · Budget]
-    R --> A[Agent Session API]
-    R --> M[Model API / LiteLLM]
-    R --- DB[(Local SQLite · Keychain / Encrypted Vault)]
+    CD[Claude Desktop] --> MCP[MCP Bridge 1.1.0]
+    MCP -->|Mac-CodeX scoped key| R[CodeV Router 4.8.124]
+    CV[CodeV Desktop · Chat / Watcher / Operator] -->|Private Unix socket| R
+    API[API Clients] -->|Loopback HTTP · Client Key| R
+    R --- SEC[Access control · Model scope · RPM · Budget]
+    R --- DB[(SQLite · Keychain / Encrypted Vault)]
+    R --> S[Session API]
+    R --> T[Task API]
+    R --> M[Model API]
+    S --> SM[Session manager · SSE · Resume · Cancel]
+    T --> Q[Task state · Create / Start / Poll / Cancel]
+    Q --> D[Agent dispatcher]
+    D --> E[Capability · Directory · Health · Capacity]
+    E --> RANK[Rank by cost tier, load, then ID]
     subgraph AG[Native Agent connectors]
-        direction TB
-        A --> CX[Mac-CodeX / Dev-CodeX]
-        A --> CC[Mac-Claude]
-        A --> AGY[Mac-Antigravity]
-        A -.-> CP[GitHub Copilot / Other Agents]
+        CX[Mac-CodeX · Codex CLI]
+        DX[Dev-CodeX · Codex CLI / Dev VM]
+        CC[Mac-Claude · Claude Code CLI]
+        AGY[Mac-Antigravity · Antigravity CLI]
+        CP[GitHub Copilot · ACP / Other Agents]
         CX --> TOOLS[Project files · Local tools]
+        DX --> TOOLS
         CC --> TOOLS
         AGY --> TOOLS
         CP -.-> TOOLS
     end
+    SM --> CX & DX & CC & AGY
+    SM -.-> CP
+    RANK --> CX & DX
+    RANK --> RES[Async run · Result / Error · Capacity slot]
+    M --> LM[LiteLLM · Routing / Usage]
     subgraph MD[Model providers]
-        M --> OL[Ollama]
-        OL --> GPT[gpt-oss:20b]
-        M -.-> CLOUD[OpenAI · Anthropic · Gemini · Vertex AI]
-        M -.-> EXT[Azure OpenAI · Bedrock · OpenRouter · Compatible APIs]
+        OL[Ollama] --> GPT[gpt-oss:20b]
+        CLOUD[OpenAI · Anthropic · Gemini · Vertex AI]
+        EXT[Azure OpenAI · Bedrock · OpenRouter · Compatible APIs]
     end
+    LM --> OL
+    LM -.-> CLOUD & EXT
     classDef core fill:#073356,stroke:#4885b2,color:#e5f0ff,stroke-width:2px;
     classDef agent fill:#123e5e,stroke:#3978a5,color:#e5f0ff;
+    classDef task fill:#493876,stroke:#9d86d0,color:#f3edff;
     classDef model fill:#193e3e,stroke:#4c9190,color:#e5fff6;
     classDef storage fill:#343844,stroke:#798396,color:#f1f3f6;
     class R,CV,CD,MCP,API core;
-    class A,CX,CC,AGY,CP,TOOLS agent;
-    class M,OL,GPT,CLOUD,EXT model;
+    class S,SM,CX,DX,CC,AGY,CP,TOOLS agent;
+    class T,Q,D,E,RANK,RES task;
+    class M,LM,OL,GPT,CLOUD,EXT model;
     class SEC,DB storage;
 ```
 
-Solid arrows show example request paths; dashed arrows show additional configurable providers. Agent integrations use the host application's native CLI adapters and their separately authorized accounts. The model API can run independently from the desktop app. The diagram describes architecture and supported connections; no live account or machine inventory is included.
+The architecture shows three API paths. Session API manages native Agent conversations, Task API creates and dispatches asynchronous execution, and Model API routes inference to local or external model providers. Dashed arrows show additional configurable providers. The Task executor currently supports Mac-CodeX and Dev-CodeX only. Agent integrations use separately authorized host CLI accounts. The model API can run independently from CodeV Desktop.
+
+### 4.8.124 changes
+
+- Agent registry lists transport, launch arguments, capabilities, allowed directories, cost tier, concurrency limits and health check settings.
+- Task dispatch checks key scope, Agent eligibility, required capabilities, allowed project directories, health and available concurrency. Automatic selection ranks eligible Agents by cost tier, active load and ID.
+- Task state progresses from `queued` to `running` and then `completed`, `failed` or `canceled`. The executor records results, errors and usage. Failed or canceled tasks retain their capacity slot until an administrator confirms the process is stopped and releases it.
+- MCP Bridge 1.1.0 adds `task_run`, `task_get` and `task_cancel` alongside session tools `codex_run` and `codex_poll`.
+
+Task execution requires an Agent with an explicitly allowed directory, healthy status and available capacity. Refer to the source API and the corresponding desktop version for configuration.
 
 ## Repository contents
 
-- `RouterSource/` — HTTP gateway, model adapters, routing and failover, credential storage, session APIs, desktop integration, and tests.
-- `mcpb/mac-codex-router-bridge/` — Node.js MCP bridge source for the Mac-CodeX session API, with asynchronous polling support. The bridge requires a dedicated client key and an explicitly configured project.
+- `RouterSource/` — HTTP gateway, model adapters, routing and failover, credential storage, session and task APIs, Agent dispatch, desktop integration, and tests.
+- `mcpb/mac-codex-router-bridge/` — Node.js MCP bridge 1.1.0 source for the Mac-CodeX session and task APIs, with asynchronous polling support. The bridge requires a dedicated client key and an explicitly configured project.
 
 ## Running the model gateway
 
@@ -109,9 +133,9 @@ with urlopen(req) as response:
 
 ### CodeV desktop and Agent integration
 
-Native Agent sessions require the corresponding CodeV Desktop resources and authenticated CLI. By default a standalone checkout resolves the resources from the installed CodeV app, or from a compatible adjacent `DesktopSource/Resources` directory. Set `CODEV_DESKTOP_RESOURCES` to a trusted local resources directory if needed. Agent integrations and the optional desktop task/window services depend on the host application and its compatible environment; they are not standalone installers.
+Native Agent sessions require the corresponding CodeV Desktop resources and authenticated CLI. By default a standalone checkout resolves the resources from the installed CodeV app, or from a compatible adjacent `DesktopSource/Resources` directory. Set `CODEV_DESKTOP_RESOURCES` to a trusted local resources directory if needed. Agent integrations and the optional desktop task service depend on the host application and its compatible environment; they are not standalone installers.
 
-The MCP bridge uses a dedicated client key scoped to `Mac-CodeX`, and a configured project name. The bridge intentionally targets the local Router endpoint. See its `manifest.json` for configuration and tool definitions.
+The MCP bridge uses a dedicated client key scoped to `Mac-CodeX`, and a configured project name. Its task tools additionally require an authorized absolute project directory. The bridge intentionally targets the local Router endpoint. See its `manifest.json` for configuration and tool definitions.
 
 ### API overview
 
@@ -125,6 +149,12 @@ The MCP bridge uses a dedicated client key scoped to `Mac-CodeX`, and a configur
 | `POST /v1/sessions` | Create Agent session |
 | `POST /v1/sessions/{id}/messages` | Start a session turn |
 | `GET /v1/sessions/{id}/events` | Stream session events |
+| `POST /v1/tasks` | Create a queued task |
+| `PATCH /v1/tasks/{id}` | Start queued task with `{"state":"running"}` |
+| `GET /v1/tasks/{id}` | Read status, result, error and capacity slot |
+| `POST /v1/tasks/{id}/cancel` | Cancel task |
+| `GET /admin/agents` | Agent registry and health |
+| `POST /admin/tasks/{id}/release` | Release held capacity after process-stop confirmation |
 | `GET /v1/generation?id=…` | Request usage and routing information |
 | `/admin/connections`, `/admin/routes`, `/admin/keys` | Administrator configuration |
 | `GET /health/readiness` | Gateway and upstream readiness |
@@ -144,4 +174,4 @@ python -m unittest discover -s RouterSource/tests -v
 node --test mcpb/mac-codex-router-bridge/poll.test.mjs
 ```
 
-Native session tests require compatible desktop resources and a test project environment. Protocol tests use mocked upstream responses. The source is provided in this private repository for development and review.
+Native session tests require compatible desktop resources and a test project environment. Protocol tests use mocked upstream responses. This source snapshot corresponds to the installed 4.8.124 Router, with a resource-discovery fallback for a separate checkout and deployment-specific identifiers removed. A personalized VM launcher and local runtime data are excluded; configure a trusted CLI on the host to enable Dev-CodeX.

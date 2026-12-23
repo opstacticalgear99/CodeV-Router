@@ -480,6 +480,47 @@ async function handleCodexPoll(args, progressToken) {
 // ---------------------------------------------------------------
 // MCP JSON-RPC 主循环（stdio）
 // ---------------------------------------------------------------
+async function taskRequest(method, path, payload, taskId) {
+  if (!ROUTER_KEY) throw new Error("Router client key is required.");
+  const res = await routerFetch(path, {
+    method, headers: authHeaders(), redirect: "error",
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const detail = await bodyText(res);
+    throw new Error(JSON.stringify({ task_id: taskId, status: res.status, error: detail }));
+  }
+  return res.json();
+}
+
+function taskPath(id) {
+  if (typeof id !== "string" || !SESSION_ID_RE.test(id)) throw new Error("Invalid task_id.");
+  return `/v1/tasks/${id}`;
+}
+
+async function handleTask(name, args) {
+  let output;
+  if (name === "task_run") {
+    const { prompt, directory } = args;
+    if (typeof prompt !== "string" || !prompt.trim()) throw new Error("A nonempty prompt is required.");
+    if (typeof directory !== "string" || !directory.startsWith("/")) throw new Error("An absolute directory is required.");
+    const { id } = await taskRequest("POST", "/v1/tasks", { agent: TARGET_MODEL, prompt, directory });
+    const { state } = await taskRequest("PATCH", taskPath(id), { state: "running" }, id);
+    output = { id, state };
+  } else {
+    const id = args.task_id;
+    const path = taskPath(id);
+    if (name === "task_get") {
+      const { state, result, error, slot_held } = await taskRequest("GET", path, undefined, id);
+      output = { state, result: result ?? null, error: error ?? null, slot_held };
+    } else {
+      const { state } = await taskRequest("POST", path + "/cancel", undefined, id);
+      output = { id, state, message: "A held slot stays held until an admin releases it." };
+    }
+  }
+  return { text: JSON.stringify(output) };
+}
+
 const TOOLS = [
   {
     name: "codex_run",
@@ -509,6 +550,33 @@ const TOOLS = [
     },
     annotations: { title: "获取 Mac-CodeX 任务结果", readOnlyHint: true, openWorldHint: false },
   },
+  {
+    name: "task_run",
+    description: "Create and dispatch a Mac-CodeX task without waiting for completion.",
+    inputSchema: {
+      type: "object",
+      properties: { prompt: { type: "string" }, directory: { type: "string" } },
+      required: ["prompt", "directory"],
+    },
+  },
+  {
+    name: "task_get",
+    description: "Read the state, result, error, and slot status of a Router task.",
+    inputSchema: {
+      type: "object",
+      properties: { task_id: { type: "string" } },
+      required: ["task_id"],
+    },
+  },
+  {
+    name: "task_cancel",
+    description: "Cancel a Router task. A held slot stays held until an admin releases it.",
+    inputSchema: {
+      type: "object",
+      properties: { task_id: { type: "string" } },
+      required: ["task_id"],
+    },
+  },
 ];
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -535,7 +603,7 @@ rl.on("line", async (line) => {
       result: {
         protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: "mac-codex-router-bridge", version: "1.0.0" },
+        serverInfo: { name: "mac-codex-router-bridge", version: "1.1.0" },
       },
     });
     return;
@@ -557,7 +625,7 @@ rl.on("line", async (line) => {
 
   if (method === "tools/call") {
     const name = params?.name;
-    if (name !== "codex_run" && name !== "codex_poll") {
+    if (!TOOLS.some((tool) => tool.name === name)) {
       sendJsonRpc({
         jsonrpc: "2.0",
         id,
@@ -569,7 +637,9 @@ rl.on("line", async (line) => {
     try {
       const progressToken = params?._meta?.progressToken;
       const handler = name === "codex_run" ? handleCodexRun : handleCodexPoll;
-      const { text, isError } = await handler(params.arguments || {}, progressToken);
+      const { text, isError } = name.startsWith("task_")
+        ? await handleTask(name, params.arguments || {})
+        : await handler(params.arguments || {}, progressToken);
       sendJsonRpc({
         jsonrpc: "2.0",
         id,

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from aiohttp import web
-from providers import Failure, SECRETS, invoke, plain, public_error, validate_connection
+from providers import Failure, SECRETS, agent_settings, invoke, plain, public_error, validate_connection
 from storage import Store, identifier
 import routing
 import sessions
@@ -255,6 +255,18 @@ async def catalog(req):
             if allowed is None or r["name"] in allowed
         ]
     return web.json_response({"object": "list", "data": models})
+
+
+async def agents(req):
+    with req.app["store"].db() as db:
+        entries = []
+        for row in db.execute("SELECT * FROM connections WHERE type='agent' ORDER BY name"):
+            config = json.loads(row["config"])
+            status = routing.metrics(db, row["id"])["status"] if row["enabled"] else "disabled"
+            entries.append(dict(id=row["id"], name=row["name"], provider=row["provider"],
+                                cli_path=config.get("cli_path"), health_status=status,
+                                **agent_settings(row["provider"], config)))
+    return web.json_response({"data": entries})
 
 
 async def diagnostics(req):
@@ -594,6 +606,201 @@ async def health(req):
     return web.json_response({"status": "ok"})
 
 
+TASK_TRANSITIONS = {
+    "running": ("queued",),
+    "completed": ("running",),
+    "failed": ("running",),
+    "canceled": ("queued", "running"),
+}
+
+
+PROJECTS = Path("/Volumes/Data/Projects")
+
+TASK_QUERY = """SELECT t.id,t.state,d.agent_id,d.choice_reason,r.held AS slot_held,r.result,r.error
+                FROM tasks t LEFT JOIN task_dispatch d ON d.task_id=t.id LEFT JOIN task_runs r ON r.task_id=t.id"""
+
+
+def task_requirements(data):
+    if set(data) - {"agent", "agent_id", "directory", "required_capabilities", "prompt"}:
+        raise Failure(400, "Unknown task field")
+    if "agent" in data and "agent_id" in data:
+        raise Failure(400, "Specify one agent selector")
+    for field in ("agent", "agent_id", "directory", "prompt"):
+        if field in data and (not isinstance(data[field], str) or not data[field].strip()
+                              or "\x00" in data[field]):
+            raise Failure(400, "Invalid " + field)
+    if "directory" in data and not Path(data["directory"]).is_absolute():
+        raise Failure(400, "Task directory must be absolute")
+    tags = data.get("required_capabilities", [])
+    if not isinstance(tags, list) or not all(isinstance(t, str) and t.strip() for t in tags):
+        raise Failure(400, "Invalid required_capabilities")
+    return data
+
+
+def reserve_agent(db, task_id, policy):
+    record = db.execute("SELECT requirements FROM task_dispatch WHERE task_id=?", (task_id,)).fetchone()
+    needs = json.loads(record[0]) if record else {}
+    if not needs.get("prompt") or not needs.get("directory"):
+        raise Failure(409, "Executable tasks require a prompt and directory")
+    try:
+        path = Path(needs["directory"])
+        project = path.relative_to(PROJECTS).parts[0]
+        project_root = (PROJECTS / project).resolve(strict=True)
+        directory = path.resolve(strict=True)
+        if (project.startswith(".") or project_root.name != project or PROJECTS not in project_root.parents
+                or not directory.is_relative_to(project_root) or not directory.is_dir()):
+            raise ValueError()
+    except (IndexError, OSError, ValueError, RuntimeError):
+        raise Failure(409, "Invalid task project directory") from None
+    tiers = ("free", "low", "medium", "high", "unknown")
+    candidates = []
+    allowed = policy.get("allowed_models")
+    for row in db.execute("SELECT * FROM connections WHERE type='agent' AND enabled=1 AND provider!='ssh-codex'"):
+        cid, name = row["id"], row["name"]
+        if needs.get("agent", name) != name or needs.get("agent_id", cid) != cid:
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        if row["provider"] != "mac-codex" or name.casefold() not in ("mac-codex", "dev-codex"):
+            continue
+        config = json.loads(row["config"])
+        settings = agent_settings(row["provider"], config)
+        if not set(needs.get("required_capabilities", [])).issubset(settings["capabilities"]):
+            continue
+        if directory is not None:
+            for root in settings["allowed_directories"]:
+                try:
+                    allowed_root = Path(root).resolve(strict=True)
+                    if directory.is_relative_to(allowed_root):
+                        break
+                except (OSError, RuntimeError):
+                    continue
+            else:
+                continue
+        if routing.metrics(db, cid)["status"] != "healthy":
+            continue
+        busy = db.execute("""SELECT count(*) FROM task_dispatch d JOIN tasks t ON t.id=d.task_id
+                             JOIN task_runs r ON r.task_id=t.id WHERE d.agent_id=? AND r.held=1""", (cid,)).fetchone()[0]
+        if busy < settings["max_concurrency"]:
+            candidates.append((tiers.index(settings["cost_tier"]), busy, cid, name, config, str(allowed_root)))
+    if not candidates:
+        raise Failure(409, "No eligible executable agent (tasks support Mac-CodeX and Dev-CodeX only)")
+    cost, busy, cid, name, config, allowed_root = min(candidates)
+    mode = "Requested agent" if "agent" in needs or "agent_id" in needs else "Ranked by cost, load, then ID"
+    reason = f"{mode}: cost={tiers[cost]}, running={busy}, id={cid}"
+    db.execute("""INSERT INTO task_dispatch(task_id,requirements,agent_id,choice_reason)
+                  VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
+                  agent_id=excluded.agent_id,choice_reason=excluded.choice_reason""",
+               (task_id, safe_json(needs), cid, reason))
+
+    return dict(project=project, task_cwd=str(directory), allowed_root=allowed_root,
+                cli_path=config.get("cli_path"), model_override=config.get("model"),
+                reasoning_effort=config.get("reasoning_effort")), cid, name, needs["prompt"]
+
+
+async def execute_task(app, task_id, row, cid, prompt, rid):
+    state, status, result, error = "failed", 502, None, "Agent turn failed"
+    try:
+        reply, _ = await asyncio.wait_for(app["agent_turn"](
+            row, "mac-codex", [{"role": "user", "content": prompt}], {}), 1920)
+        result = reply["answer"]
+        if not isinstance(result, str):
+            raise ValueError("Missing answer")
+        state, status, error = "completed", 200, None
+    except asyncio.CancelledError:
+        if app["executor_shutdown"].is_set():
+            state, status, error = "failed", 503, "Router interrupted the task"
+        else:
+            state, status, error = "canceled", 408, "Agent turn canceled"
+    except asyncio.TimeoutError:
+        status, error = 504, "Agent turn timed out"
+    except Failure as exc:
+        status, error = exc.code, str(exc)
+    except Exception:
+        pass
+    finally:
+        store = app["store"]
+        with store.db() as db:
+            if db.execute("UPDATE tasks SET state=? WHERE id=? AND state='running'",
+                          (state, task_id)).rowcount:
+                db.execute("UPDATE task_runs SET result=?,error=?,held=? WHERE task_id=?",
+                           (result if state == "completed" else None, error, int(state != "completed"), task_id))
+        store.finish(rid, cid, status, {}, None, [{"connection_id": cid, "status": status}])
+
+
+async def release_task_slot(req):
+    if (await body(req)).get("process_stopped") is not True:
+        raise Failure(400, "Confirm process_stopped before releasing capacity")
+    tid = req.match_info["id"]
+    if tid in req.app["turn_tasks"]:
+        raise Failure(409, "Session is still active")
+    with req.app["store"].db() as db:
+        if not db.execute("""UPDATE task_runs SET held=0 WHERE task_id=? AND held=1 AND
+                          task_id IN (SELECT id FROM tasks WHERE state IN ('failed','canceled'))""",
+                          (tid,)).rowcount:
+            raise Failure(409, "No terminal task slot to release")
+    return web.json_response({"id": tid, "slot_held": False})
+
+
+async def router_tasks(req):
+    owner = req["key"]["id"]
+    task_id = req.match_info.get("id")
+    state = None
+    if req.method == "PATCH":
+        state = (await body(req)).get("state")
+        if not isinstance(state, str) or state not in TASK_TRANSITIONS:
+            raise Failure(400, "Invalid target state")
+    elif req.match_info.get("action") == "cancel":
+        state = "canceled"
+
+    requirements = {}
+    if task_id is None and req.method == "POST" and req.can_read_body:
+        requirements = task_requirements(await body(req))
+    with req.app["store"].db() as db:
+        if task_id is None:
+            if req.method in ("GET", "HEAD"):
+                rows = db.execute(TASK_QUERY + " WHERE owner=? ORDER BY t.rowid", (owner,))
+                return web.json_response({"data": [dict(row) for row in rows]})
+            task_id = identifier()
+            db.execute("INSERT INTO tasks(id,owner,state) VALUES(?,?,'queued')", (task_id, owner))
+            db.execute("INSERT INTO task_dispatch(task_id,requirements) VALUES(?,?)",
+                       (task_id, safe_json(requirements)))
+            return web.json_response({"id": task_id, "state": "queued"}, status=201)
+
+        if state is not None:
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute(TASK_QUERY + " WHERE t.id=? AND owner=?", (task_id, owner)).fetchone()
+        if row is None:
+            raise Failure(404, "Unknown task")
+        if state is None:
+            return web.json_response(dict(row))
+        if row["state"] != state:
+            if row["state"] not in TASK_TRANSITIONS[state]:
+                raise Failure(409, "Invalid task transition")
+            if state == "running":
+                policy = req["key"]["policy"]
+                context, cid, name, prompt = reserve_agent(db, task_id, policy)
+                if policy.get("budget") is not None:
+                    raise Failure(402, "Agent billing unavailable")
+                rid = req.app["store"].start(req["key"], name, transaction=db)
+                db.execute("INSERT INTO task_runs(task_id,request_id,held) VALUES(?,?,1)", (task_id, rid))
+            elif state in ("completed", "failed"):
+                raise Failure(409, "Only the executor can finish a task")
+            elif row["state"] == "running":
+                db.execute("UPDATE task_runs SET error='Agent turn canceled' WHERE task_id=?", (task_id,))
+                active = req.app["turn_tasks"].get(task_id)
+                if active:
+                    active.cancel()
+            db.execute("UPDATE tasks SET state=? WHERE id=?", (state, task_id))
+            if state == "running":
+                db.commit()
+                active = asyncio.create_task(execute_task(req.app, task_id, context, cid, prompt, rid))
+                turns = req.app["turn_tasks"]
+                turns[task_id] = active
+                active.add_done_callback(lambda _: turns.pop(task_id, None))
+        return web.json_response(dict(db.execute(TASK_QUERY + " WHERE t.id=?", (task_id,)).fetchone()))
+
+
 async def task_status(req):
     from tasks import database, snapshot
     def read():
@@ -609,6 +816,7 @@ def application(directory, provider=invoke):
     app["interval"] = max(10, int(config.get("health_interval_seconds", 300)))
     app.cleanup_ctx.extend([sessions.lifecycle, monitor])
     app["turn_tasks"] = {}
+    app["executor_shutdown"] = asyncio.Event()
     app["agent_turn"] = sessions.native_turn
     for method, path in (
         ("GET", "/v1/sessions"),
@@ -617,6 +825,11 @@ def application(directory, provider=invoke):
         ("POST", "/v1/sessions/{id}/{action:messages|resume|cancel|approvals}"),
     ):
         app.router.add_route(method, path, sessions.handle)
+    app.router.add_get("/v1/tasks", router_tasks)
+    app.router.add_post("/v1/tasks", router_tasks)
+    app.router.add_get("/v1/tasks/{id}", router_tasks)
+    app.router.add_patch("/v1/tasks/{id}", router_tasks)
+    app.router.add_post("/v1/tasks/{id}/{action:cancel}", router_tasks)
     app["store"] = Store(directory)
     with app["store"].db() as db:
         db.executescript(routing.SCHEMA)
@@ -638,6 +851,8 @@ def application(directory, provider=invoke):
     ):
         for method in methods:
             app.router.add_route(method, path, routing.routes)
+    app.router.add_post("/admin/tasks/{id}/release", release_task_slot)
+    app.router.add_get("/admin/agents", agents)
     app.router.add_get("/admin/logs", accounting)
     if sys.platform == "darwin" and Path(directory).resolve() == Path.home() / "Library/Application Support/CodeVRouter":
         app.router.add_get("/admin/tasks", task_status)

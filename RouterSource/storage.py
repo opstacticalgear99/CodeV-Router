@@ -214,7 +214,7 @@ class Store:
             raise Failure(401, "Invalid Router key")
         return dict(row, policy=json.loads(row["policy"]))
 
-    def start(self, key, model, reservation=0):
+    def start(self, key, model, reservation=0, transaction=None):
         policy = key["policy"]
         if (
             policy.get("allowed_models") is not None
@@ -223,8 +223,9 @@ class Store:
             raise Failure(403, "Model unavailable for this key")
         now = time.time()
         rid = identifier()
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with (self.db() if transaction is None else contextlib.nullcontext(transaction)) as db:
+            if transaction is None:
+                db.execute("BEGIN IMMEDIATE")
             count = db.execute(
                 "SELECT count(*) FROM requests WHERE key_id=? AND started>?",
                 (key["id"], now - 60),

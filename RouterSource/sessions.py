@@ -14,6 +14,15 @@ from probes import resources
 from storage import Failure, identifier
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks(
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed','canceled')));
+CREATE TABLE IF NOT EXISTS task_dispatch(
+    task_id TEXT PRIMARY KEY, requirements TEXT NOT NULL, agent_id TEXT, choice_reason TEXT);
+CREATE INDEX IF NOT EXISTS dispatch_by_agent ON task_dispatch(agent_id);
+CREATE TABLE IF NOT EXISTS task_runs(
+    task_id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, held INTEGER NOT NULL,
+    result TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,owner TEXT,model TEXT,project TEXT,connection_id TEXT,
     state TEXT,turn_id TEXT,history TEXT,native TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,expires REAL,decision TEXT);
@@ -66,6 +75,7 @@ async def native_turn(row, profile, messages, native):
             {
                 "action": "turn",
                 "profile": profile,
+                **({"task_cwd": row["task_cwd"], "allowed_root": row["allowed_root"]} if "task_cwd" in row else {}),
                 "project": row["project"],
                 "messages": messages,
                 **native,
@@ -352,6 +362,9 @@ async def lifecycle(app):
         raise RuntimeError("Router already running for this data directory") from None
     with app["store"].db() as db:
         db.executescript(SCHEMA)
+        db.execute("""UPDATE task_runs SET error='Router interrupted the task'
+                      WHERE task_id IN (SELECT id FROM tasks WHERE state='running')""")
+        db.execute("UPDATE tasks SET state='failed' WHERE state='running'")
         for row in db.execute(
             "SELECT id,turn_id FROM sessions WHERE state='running'"
         ).fetchall():
@@ -362,6 +375,7 @@ async def lifecycle(app):
             (time.time(),),
         )
     yield
+    app["executor_shutdown"].set()
     tasks = list(app["turn_tasks"].values())
     for task in tasks:
         task.cancel()

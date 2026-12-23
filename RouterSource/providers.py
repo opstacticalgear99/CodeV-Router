@@ -66,6 +66,13 @@ SECRETS = {
 }
 
 
+def agent_settings(provider, config):
+    defaults = dict(transport="acp" if provider == "github-copilot" else "cli",
+                    launch_args=[], capabilities=[], allowed_directories=[],
+                    max_concurrency=1, cost_tier="unknown", health_check="adapter")
+    return {field: config.get(field, value) for field, value in defaults.items()}
+
+
 def validate_connection(row):
     config = row["config"]
     if (
@@ -77,7 +84,27 @@ def validate_connection(row):
     if not isinstance(config, dict) or type(row["enabled"]) is not bool:
         raise Failure(400, "Invalid connection settings")
     if row["type"] == "agent":
-        allowed = {"cli_path"}
+        settings = agent_settings(row["provider"], config)
+        allowed = {"cli_path", *settings}
+        if settings["transport"] not in ("cli", "acp", "ssh"):
+            raise Failure(400, "Invalid agent transport")
+        for field in ("launch_args", "capabilities", "allowed_directories"):
+            values = settings[field]
+            if not isinstance(values, list) or not all(
+                isinstance(v, str) and "\x00" not in v and (field == "launch_args" or v.strip())
+                for v in values
+            ):
+                raise Failure(400, "Expected a string array for " + field)
+        if any(not os.path.isabs(v) for v in settings["allowed_directories"]):
+            raise Failure(400, "Expected absolute allowed directories")
+        if type(settings["max_concurrency"]) is not int or settings["max_concurrency"] < 1:
+            raise Failure(400, "Expected positive max_concurrency")
+        if settings["cost_tier"] not in ("unknown", "free", "low", "medium", "high"):
+            raise Failure(400, "Invalid cost tier")
+        if settings["health_check"] not in ("adapter", "executable"):
+            raise Failure(400, "Invalid agent health check")
+        if settings["health_check"] == "executable" and not config.get("cli_path"):
+            raise Failure(400, "Executable health check requires cli_path")
         if row["provider"] == "mac-codex":
             allowed.update(("model", "reasoning_effort"))
             model = config.get("model", "default")

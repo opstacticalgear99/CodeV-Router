@@ -26,6 +26,16 @@ def resources():
 async def agent_probe(row):
     folder = resources()
     provider = row["provider"]
+    if row["config"].get("health_check") == "executable":
+        path = row["config"]["cli_path"]
+        return 200 if os.path.isfile(path) and os.access(path, os.X_OK) else 503
+    if provider == "local":
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as client:
+            async with client.get("http://127.0.0.1:11434/api/tags", allow_redirects=False) as reply:
+                if reply.status != 200:
+                    return 503
+                models = (await reply.json())["models"]
+                return 200 if any(model.get("name") == "gpt-oss:20b" for model in models) else 503
     if provider == "agy":
         args = ["/usr/bin/python3", "-B", str(folder / "agy_peer.py")]
         payload = {"action": "health"}

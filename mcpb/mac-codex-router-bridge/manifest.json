@@ -2,7 +2,7 @@
   "manifest_version": "0.1",
   "name": "mac-codex-router-bridge",
   "display_name": "Mac-CodeX Router Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "通过本机 Router (127.0.0.1:4141) 安全调用固定项目的 Mac-CodeX Agent",
   "author": {
     "name": "Local Developer"
@@ -27,6 +27,18 @@
     {
       "name": "codex_poll",
       "description": "只读：继续获取 codex_run 返回 running 的那一轮的结果，需要 session_id 和 turn_id，不会重新发送任务。"
+    },
+    {
+      "name": "task_run",
+      "description": "Create and dispatch a Mac-CodeX task without waiting for completion."
+    },
+    {
+      "name": "task_get",
+      "description": "Read the state, result, error, and slot status of a Router task."
+    },
+    {
+      "name": "task_cancel",
+      "description": "Cancel a Router task. A held slot stays held until an admin releases it."
     }
   ],
   "user_config": {
